@@ -14,6 +14,40 @@
 应报表/报单写入后，在**同一个 SQLite 事务**内增量重算受影响小时并更新物化结果表；
 **查日报只读物化表，不重扫报单**（有 SQL 追踪测试佐证）。
 
+### 同进程多套库（文件库 + 演练内存库）
+
+`create_app(db_path)` 可在**一个进程内开多套互不串库的 API**：每套 app 在创建时
+选定自己的库实例（文件库或 `:memory:` 内存库），路由通过依赖注入闭包绑定该库，
+请求只在本库内受理应报表/报单、核对版号、更新与查询物化日报：
+
+- 文件库与内存库、内存库与内存库之间数据完全隔离；同一河段+日期+队伍可在两库
+  **各自从第 1 版填报**，版号序列互不影响（重提旧版各自返回 409）；
+- 每个库实例独占连接工厂与**自己的写锁**：一套库的写事务未提交时，另一套独立
+  库仍能完成填报与查询；
+- 每个 `:memory:` 实例使用独占命名的共享 cache 内存库 + 常驻 anchor 连接，
+  再开一套内存库不会冲掉先开的内存库数据；
+- 模块级 `app.db` 的 `init_db/connect/write_transaction` 旧 API 仍保留，
+  作用于“默认库”，方便历史脚本与直接调用 `app.service` 的测试；多套 API 并存时
+  请显式持有各自的 `Database` 实例（service 函数均支持 `database=` 参数）。
+
+同进程双库填报/查日报的可运行示例（TestClient 走完整 HTTP 链路，含三套库与断言）：
+
+```bash
+python3 scripts/multi_db_demo.py
+```
+
+代码层面最小用法：
+
+```python
+from app.main import create_app
+from fastapi.testclient import TestClient
+
+file_app  = create_app("data/flood.db")   # 正式文件库
+drill_app = create_app(":memory:")        # 演练内存库
+file_client, drill_client = TestClient(file_app), TestClient(drill_app)
+# 两个 client 路由完全相同，但各自只读写自己的库，互不串库。
+```
+
 ---
 
 ## 1. Docker Compose 启动（推荐）
@@ -41,7 +75,7 @@ FLOOD_DB_PATH=data/flood.db uvicorn app.main:app --reload --port 8000
 # 或：python main.py ；或：uvicorn main:app
 ```
 
-跑自动化自测（56 个用例，覆盖全部业务规则）：
+跑自动化自测（65 个用例，覆盖全部业务规则与多库隔离）：
 
 ```bash
 pip install -r requirements-dev.txt
@@ -181,21 +215,23 @@ GET      /api/reports?section=...&day=...&team=...
 | 更正与日报同时生效、失败保留原状 | 写新版 + 重算 + 读新日报在 `BEGIN IMMEDIATE` 同一事务，异常 `ROLLBACK`（有 monkeypatch 故障注入测试） |
 | 查日报不重扫报单 | 读路径仅 `SELECT hourly_result / obligation_versions`；测试用 SQLite trace 断言 SQL 不出现 `report_versions` |
 | 查日报快 | 每 河段+日 固定 24 行物化结果，与报单版本数量无关 |
+| 同进程多套库不串库 | `app/db.py` 改为 `Database` 类：每实例独占库路径/内存 anchor/写锁；`create_app` 每套 app 建独立实例，`app/api.py` 用 `build_router(database)` + FastAPI 依赖注入把本库传给每个端点；service 函数显式接收 `database` 参数 |
+| 一套库长事务不阻塞另一套 | 写锁是 `Database` 实例级 `RLock` 而非进程全局；文件库/内存库实例之间无共享锁，测试用线程 + 事件屏障验证 A 库事务挂起时 B 库照常填报查询 |
 
 ### 目录
 
 ```text
 app/
-  main.py           # FastAPI 工厂、CORS、/ 与 /healthz
-  api.py            # 路由 + 多种路径别名
+  main.py           # FastAPI 工厂：每套 app 独占一个 Database 实例
+  api.py            # build_router(database) 路由工厂 + 依赖注入 + 路径别名
   normalization.py  # 宽容输入解析/校验 -> 规范结构
   core.py           # 纯领域逻辑：指纹、增量差异、去重/冲突/缺报判定
-  service.py        # 用例 + SQLite 事务 + 物化读写
-  db.py             # 连接、schema、事务
+  service.py        # 用例（显式 database 参数）+ SQLite 事务 + 物化读写
+  db.py             # Database 类（每实例独立连接/内存 anchor/写锁）+ 默认库兼容层
   errors.py         # 404/409/422 统一错误体
-scripts/smoke_test.py, scripts/demo.sh
+scripts/smoke_test.py, scripts/demo.sh, scripts/multi_db_demo.py
 requests.http
-tests/              # 56 个 pytest 用例
+tests/              # 65 个 pytest 用例（含 test_multi_database.py 多库隔离）
 Dockerfile, docker-compose.yml, requirements*.txt
 ```
 
@@ -203,26 +239,39 @@ Dockerfile, docker-compose.yml, requirements*.txt
 
 ## 6. 实测结果
 
-在本仓库开发环境（Python 3.11，独立 venv 安装 `requirements-dev.txt`）实测：
+在本仓库开发环境（Python 3.11，独立安装 `requirements-dev.txt` 同版本依赖）实测：
 
-- `pytest`：**56 passed**，覆盖缺报≠零、零报/漏填、只采最新、跨队去重、
-  等级冲突、缺报+冲突并存、版号 409、增量重算集合、更正不沿用旧数、
-  故障注入回滚、查日报 SQL 不碰报单表、UTC 日/河段隔离、中文与别名路径等。
+- `pytest`：**65 passed**。其中原有 56 个用例全部保持通过（仅把读路径 SQL 追踪
+  测试的 monkeypatch 目标从模块级 `db.connect` 调整为 `db.Database.connect`，
+  夹具改为每用例独立内存库）；新增 `tests/test_multi_database.py` 9 个用例覆盖：
+  - 文件库与内存库同进程并存，文件库原日报在内存库创建后仍可查、续报不串库；
+  - 同一河段+日期+队伍在两库各自从 v1 填报，版号 409 各自独立计数；
+  - 两套内存库先后创建，先开的内存库数据不被后开的覆盖，anchor URI 各自唯一；
+  - 线程屏障验证 A 库写事务挂起未提交时，B 库仍能完成填报与查询；
+  - 两个线程并发写两套独立库均成功，service 层 `database=` 显式传库同样隔离。
+- 真实 `uvicorn` 进程（同进程两个 server 分别监听 18001/18002，一套文件库一套
+  内存库）HTTP 实测：两库 PUT/GET/409/报单/日报全部按库隔离，符合预期。
 - 真实 `uvicorn` 进程 + 文件 SQLite：`scripts/smoke_test.py`
   **20 项端到端断言全部通过**；`scripts/demo.sh` 输出的 3/8/9/10/11 时结果、
   `recomputed=[5]`、409 均符合预期。
-- 杀掉进程用同一 SQLite 文件重启后，日报数据仍在（持久化验证通过）；
-  根级 `main:app` 入口与 `app.main:app` 均可用。
-- `docker-compose.yml` YAML 解析通过，healthcheck 命令在等价环境退出码 0。
+- `scripts/multi_db_demo.py` 同进程双库（+第三套内存库）示例断言全部通过。
+- 文件库持久化：丢弃 app 后用同路径重新 `create_app`，原 v1 数据仍在、可续报 v2。
+- 根级 `main:app` 入口与 `app.main:app` 均可用；`from app.api import router`、
+  `app.db.init_db/connect/write_transaction` 等旧导入路径保持兼容。
+- `docker-compose.yml` YAML 解析通过，配置（卷、`FLOOD_DB_PATH`、healthcheck）未改动；
+  全部 Python 源文件 `py_compile` 通过。
 
 ## 7. 未完成项 / 限制（如实说明）
 
-- 当前沙箱内**没有 docker / compose / podman 守护进程**，因此
+- 当前沙箱内**没有 docker / compose / podman 守护进程，也无法用 apt 装包**，因此
   `docker compose up --build` 未能在本机真实构建运行；已用同版本
-  Python 3.11 + 锁定依赖 + 真实 uvicorn/SQLite 完成等价运行验证，
-  Compose 文件仅通过 YAML 与命令检查。首次在有 Docker 的机器上构建时，
-  需联网拉取 `python:3.11-slim` 与 pip 包。
-- 未做鉴权/多租户/限流；按题设是内部日报 API。SQLite 写事务已串行化，
+  Python 3.11 + 锁定依赖 + 真实 uvicorn/SQLite 完成等价运行验证（含同进程双
+  uvicorn 双库 HTTP 实测），Compose 文件仅通过 YAML 与配置检查。首次在有 Docker
+  的机器上构建时，需联网拉取 `python:3.11-slim` 与 pip 包。
+- Compose 默认仍是单 app、单文件库的正式部署形态；“同进程多套库”面向演练/嵌入
+  场景，通过多次 `create_app` 在进程内构建（示例见 `scripts/multi_db_demo.py`，
+  含分别起 uvicorn 监听不同端口的注释代码），未在 Compose 里增加第二套服务。
+- 未做鉴权/多租户/限流；按题设是内部日报 API。SQLite 写事务已按库串行化，
   Compose 默认单 uvicorn 进程；若要多 worker/多实例，建议换 Postgres。
 - 未保留日报的历史快照版本（只保留应报表与报单的全版本，以及当前物化结果）；
   题目未要求日报本身的历史版本查询。

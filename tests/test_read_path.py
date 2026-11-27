@@ -10,15 +10,15 @@ def test_daily_report_selects_only_materialized_tables(client, monkeypatch):
     service.submit_report("r", "2026-10-01", "t1", zero_report(), 1)
     service.submit_report("r", "2026-10-01", "t2", zero_report(), 1)
 
-    orig_connect = db.connect
+    orig_connect = db.Database.connect
     statements: list[str] = []
 
-    def spying_connect():
-        conn = orig_connect()
+    def spying_connect(self):
+        conn = orig_connect(self)
         conn.set_trace_callback(lambda sql: statements.append(sql))
         return conn
 
-    monkeypatch.setattr(db, "connect", spying_connect)
+    monkeypatch.setattr(db.Database, "connect", spying_connect)
 
     resp = client.get("/api/sections/r/days/2026-10-01/daily-report")
     assert resp.status_code == 200
@@ -33,15 +33,15 @@ def test_daily_report_selects_only_materialized_tables(client, monkeypatch):
 def test_single_hour_also_uses_materialized_table(client, monkeypatch):
     service.submit_obligation("r", "2026-10-02", obligation_map(), 1)
 
-    orig_connect = db.connect
+    orig_connect = db.Database.connect
     statements: list[str] = []
 
-    def spying_connect():
-        conn = orig_connect()
+    def spying_connect(self):
+        conn = orig_connect(self)
         conn.set_trace_callback(lambda sql: statements.append(sql))
         return conn
 
-    monkeypatch.setattr(db, "connect", spying_connect)
+    monkeypatch.setattr(db.Database, "connect", spying_connect)
     resp = client.get("/api/sections/r/days/2026-10-02/hours/3")
     assert resp.status_code == 200
     assert not [s for s in statements if "report_versions" in s]

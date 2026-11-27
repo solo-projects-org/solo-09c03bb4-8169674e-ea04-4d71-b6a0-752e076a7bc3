@@ -7,11 +7,17 @@ from datetime import datetime, timezone
 from typing import Any
 
 from . import core, db
+from .db import Database
 from .errors import NotFound, VersionConflict
 
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _db(database: Database | None) -> Database:
+    """显式传入的库优先；未传时回落到模块默认库（兼容直接调用 service 的旧代码）。"""
+    return database if database is not None else db.get_default()
 
 
 # ------------------------------------------------------------------ helpers
@@ -169,9 +175,10 @@ def submit_obligation(
     day: str,
     hours: dict[str, list[str]],
     supplied_version: int | None = None,
+    database: Database | None = None,
 ) -> dict[str, Any]:
     now = utc_now_iso()
-    with db.write_transaction() as conn:
+    with _db(database).write_transaction() as conn:
         row = get_latest_obligation(conn, section, day)
         latest_version = row["version"] if row is not None else 0
         version = _check_version(supplied_version, latest_version, "应报表")
@@ -207,8 +214,10 @@ def submit_obligation(
     }
 
 
-def get_obligation(section: str, day: str) -> dict[str, Any]:
-    with db.read_connection() as conn:
+def get_obligation(
+    section: str, day: str, database: Database | None = None
+) -> dict[str, Any]:
+    with _db(database).read_connection() as conn:
         row = get_latest_obligation(conn, section, day)
         if row is None:
             raise NotFound(f"河段 {section} 在 {day}（UTC）尚无应报表")
@@ -229,9 +238,10 @@ def submit_report(
     team: str,
     hours_map: dict[str, list[dict[str, str | None]]],
     supplied_version: int | None = None,
+    database: Database | None = None,
 ) -> dict[str, Any]:
     now = utc_now_iso()
-    with db.write_transaction() as conn:
+    with _db(database).write_transaction() as conn:
         row = get_latest_report_row(conn, section, day, team)
         latest_version = row["version"] if row is not None else 0
         version = _check_version(supplied_version, latest_version, f"队伍 {team} 报单")
@@ -282,9 +292,13 @@ def submit_report(
 
 
 def get_team_report(
-    section: str, day: str, team: str, all_versions: bool = False
+    section: str,
+    day: str,
+    team: str,
+    all_versions: bool = False,
+    database: Database | None = None,
 ) -> dict[str, Any]:
-    with db.read_connection() as conn:
+    with _db(database).read_connection() as conn:
         if all_versions:
             rows = conn.execute(
                 """SELECT version, hours_json, created_at FROM report_versions
@@ -322,8 +336,10 @@ def get_team_report(
 
 # ------------------------------------------------------------------ daily report reads
 
-def get_daily_report(section: str, day: str, hour: int | None = None) -> dict[str, Any]:
-    with db.read_connection() as conn:
+def get_daily_report(
+    section: str, day: str, hour: int | None = None, database: Database | None = None
+) -> dict[str, Any]:
+    with _db(database).read_connection() as conn:
         report = _build_daily_report(conn, section, day)
     if hour is not None:
         matched = [h for h in report["hours"] if h["hour"] == hour]
@@ -332,8 +348,10 @@ def get_daily_report(section: str, day: str, hour: int | None = None) -> dict[st
     return report
 
 
-def get_hour_report(section: str, day: str, hour: int) -> dict[str, Any]:
-    with db.read_connection() as conn:
+def get_hour_report(
+    section: str, day: str, hour: int, database: Database | None = None
+) -> dict[str, Any]:
+    with _db(database).read_connection() as conn:
         ob = get_latest_obligation(conn, section, day)
         if ob is None:
             raise NotFound(f"河段 {section} 在 {day}（UTC）尚无应报表")
