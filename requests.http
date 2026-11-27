@@ -1,0 +1,175 @@
+### 河段防汛日报 API —— 可直接试跑的请求集合
+### 用法：VS Code / JetBrains 安装 REST Client 类插件后，逐个点击 “Send Request”。
+### 也可照抄其中 curl；或直接运行：python3 scripts/smoke_test.py
+###
+### 重跑提示：显式 version 必须严格递增。重跑整套时，把下面 @section 换成新值，
+### 或把所有 version: 1 / 2 递增；不带 version 字段时服务端会自动分配版号。
+
+@host = http://localhost:8000
+@section = demo-reach-001
+@day = 2026-07-15
+
+### 0. 健康检查
+GET {{host}}/healthz
+
+### 0.1 服务说明（含接口索引）
+GET {{host}}/
+
+### 1. 提交应报表 v1（整日，24 小时；default_teams 为未单列小时的兜底队伍）
+###    8 时双队；9 时仅二队；10 时一+三；11 时一+二+三
+PUT {{host}}/api/sections/{{section}}/days/{{day}}/obligation
+Content-Type: application/json
+
+{
+  "version": 1,
+  "default_teams": ["team-1"],
+  "hours": {
+    "8": ["team-1", "team-2"],
+    "9": ["team-2"],
+    "10": ["team-1", "team-3"],
+    "11": ["team-1", "team-2", "team-3"]
+  }
+}
+
+### 1.1 不带 version 再提交一次相同内容：服务端自增为 v2，且 recomputed_hours=[]
+PUT {{host}}/api/sections/{{section}}/days/{{day}}/obligation
+Content-Type: application/json
+
+{
+  "default_teams": ["team-1"],
+  "hours": {
+    "8": ["team-1", "team-2"],
+    "9": ["team-2"],
+    "10": ["team-1", "team-3"],
+    "11": ["team-1", "team-2", "team-3"]
+  }
+}
+
+### 2. team-1 报单 v1：empty_hours="all" 表示其余 21 个小时全部显式零报
+PUT {{host}}/api/sections/{{section}}/days/{{day}}/reports/team-1
+Content-Type: application/json
+
+{
+  "version": 1,
+  "empty_hours": "all",
+  "hours": {
+    "8":  [{"number": "X-8", "level": 2}],
+    "10": [{"number": "X-10", "level": 2}],
+    "11": [{"number": "X-11", "level": 1}]
+  }
+}
+
+### 3. team-2 报单 v1：
+###    empty_hours 列出除 9 时外的所有小时 => 9 时缺键=漏填=缺报
+###    8 时 X-8/2 与 team-1 同号同级（只算一次）；11 时 X-11 等级 2 vs 1（冲突）
+PUT {{host}}/api/sections/{{section}}/days/{{day}}/reports/team-2
+Content-Type: application/json
+
+{
+  "version": 1,
+  "empty_hours": [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23],
+  "hours": {
+    "8":  [{"number": "X-8", "level": "2"}],
+    "11": [{"number": "X-11", "level": 2}]
+  }
+}
+
+### 4. team-3 报单 v1：10 时 X-10 等级 3（与 team-1 的 2 冲突）；11 时漏填
+PUT {{host}}/api/sections/{{section}}/days/{{day}}/reports/team-3
+Content-Type: application/json
+
+{
+  "version": 1,
+  "empty_hours": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23],
+  "hours": {
+    "10": [{"number": "X-10", "level": 3}]
+  }
+}
+
+### 5. 查整日日报（只读物化结果，不重扫报单）
+GET {{host}}/api/sections/{{section}}/days/{{day}}/daily-report
+
+### 5.1 只看单个小时：9=缺报，10=冲突，11=缺报+冲突，8=去重后 1 个
+GET {{host}}/api/sections/{{section}}/days/{{day}}/hours/9
+
+### 5.2 用 query 参数只取 11 时
+GET {{host}}/api/sections/{{section}}/days/{{day}}/daily-report?hour=11
+
+### 6. 整日更正应报表 v3（示例：5 时加派 team-2），写入与日报重算同一事务
+###    注意：若上面 1.1 已把版号用到 2，这里请用 3；否则用 2。
+PUT {{host}}/api/sections/{{section}}/days/{{day}}/obligation
+Content-Type: application/json
+
+{
+  "version": 3,
+  "default_teams": ["team-1"],
+  "hours": {
+    "5":  ["team-1", "team-2"],
+    "8":  ["team-1", "team-2"],
+    "9":  ["team-2"],
+    "10": ["team-1", "team-3"],
+    "11": ["team-1", "team-2", "team-3"]
+  }
+}
+
+### 7. team-1 报单 v2：只把 8 时改为空清单；响应中 recomputed_hours 应只有 [8]
+PUT {{host}}/api/sections/{{section}}/days/{{day}}/reports/team-1
+Content-Type: application/json
+
+{
+  "version": 2,
+  "empty_hours": "all",
+  "hours": {
+    "8":  [],
+    "10": [{"number": "X-10", "level": 2}],
+    "11": [{"number": "X-11", "level": 1}]
+  }
+}
+
+### 8. 版号不倒退：重复提交 v1 应得到 409 version_conflict
+PUT {{host}}/api/sections/{{section}}/days/{{day}}/reports/team-2
+Content-Type: application/json
+
+{
+  "version": 1,
+  "empty_hours": "all"
+}
+
+### 9. 查 team-1 最新报单 / 全部历史版本
+GET {{host}}/api/sections/{{section}}/days/{{day}}/reports/team-1
+
+### 9.1 全部版本
+GET {{host}}/api/sections/{{section}}/days/{{day}}/reports/team-1?all=true
+
+### 10. 扁平 query 风格的日报（等价路径，便于脚本/浏览器直接打开）
+GET {{host}}/api/daily-report?section={{section}}&day={{day}}
+
+### 10.1 扁平单小时
+GET {{host}}/api/hour?section={{section}}&day={{day}}&hour=10
+
+### 11. 中文河段/队伍/字段别名也支持（URL 中中文建议由客户端自动编码）
+PUT {{host}}/api/obligations
+Content-Type: application/json
+
+{
+  "section": "清河三段",
+  "day": "2026-07-15",
+  "default_teams": ["巡查一队"]
+}
+
+###
+PUT {{host}}/api/reports
+Content-Type: application/json
+
+{
+  "section": "清河三段",
+  "day": "2026-07-15",
+  "team": "巡查一队",
+  "empty_hours": "all",
+  "hours": {
+    "8": [{"险情号": "险-001", "等级": "重大"}]
+  }
+}
+
+###
+GET {{host}}/api/daily-report?section=清河三段&day=2026-07-15

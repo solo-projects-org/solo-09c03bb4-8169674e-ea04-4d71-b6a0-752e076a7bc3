@@ -1,0 +1,4 @@
+-r requirements.txt
+# 运行 pytest 套件 / FastAPI TestClient 所需（版本为实测组合）
+pytest==9.2.0
+httpx==0.29.0
